@@ -12,6 +12,12 @@ import Foundation
 final class FakeEventStore: EventStore {
     var stubbedCalendars: [MBCalendar]
     var stubbedEvents: [MBEvent]
+    /// When set, the next `fetchAllCalendars` / `fetchEventsForDateRange` call
+    /// throws this error. Cleared after one throw so callers can simulate a
+    /// transient failure followed by recovery.
+    var pendingError: Error?
+    /// Counter so tests can assert on the number of fetch attempts.
+    private(set) var fetchCallCount: Int = 0
 
     init(calendars: [MBCalendar] = [], events: [MBEvent] = []) {
         stubbedCalendars = calendars
@@ -21,7 +27,12 @@ final class FakeEventStore: EventStore {
     // MARK: - EventStore
 
     func fetchAllCalendars() async throws -> [MBCalendar] {
-        stubbedCalendars
+        fetchCallCount += 1
+        if let error = pendingError {
+            pendingError = nil
+            throw error
+        }
+        return stubbedCalendars
     }
 
     func fetchEventsForDateRange(

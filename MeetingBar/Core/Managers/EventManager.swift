@@ -18,10 +18,23 @@ public enum EventManagerError: Error {
     case eventFetchFailed(Error)
 }
 
+private enum FetchOutcome {
+    case success([MBCalendar], [MBEvent])
+    case failure(Error)
+}
+
 @MainActor
 public class EventManager: ObservableObject {
     @Published public private(set) var calendars: [MBCalendar] = []
     @Published public private(set) var events: [MBEvent] = []
+
+    /// Timestamp of the last successful refresh. `nil` means we have never
+    /// successfully fetched events in this process lifetime.
+    @Published public private(set) var lastSuccessfulFetch: Date?
+
+    /// The last refresh error, if the most recent attempt failed. `nil` once a
+    /// subsequent attempt succeeds. Drives the menu bar staleness indicator.
+    @Published public private(set) var lastFetchError: Error?
 
     var provider: EventStore
     private let refreshInterval: TimeInterval
@@ -48,7 +61,12 @@ public class EventManager: ObservableObject {
     public func changeEventStoreProvider(_ newProvider: EventStoreProvider, withSignOut: Bool = false) async {
         Defaults[.eventStoreProvider] = newProvider
         Defaults[.selectedCalendarIDs] = []
+        // Reset everything tied to the previous provider so the menu doesn't
+        // show stale data from a different account/source after the switch.
         calendars = []
+        events = []
+        lastFetchError = nil
+        lastSuccessfulFetch = nil
 
         if withSignOut {
             await provider.signOut()
@@ -167,36 +185,53 @@ public class EventManager: ObservableObject {
 
         // E) When any fires, fetch calendars & events
         trigger
-            .flatMap { [weak self] _ -> AnyPublisher<([MBCalendar], [MBEvent]), Never> in
+            .flatMap { [weak self] _ -> AnyPublisher<FetchOutcome, Never> in
                 guard let self = self else {
-                    return Just(([], [])).eraseToAnyPublisher()
+                    return Just(.failure(EventManagerError.eventStoreNotAvailable))
+                        .eraseToAnyPublisher()
                 }
                 return Deferred {
-                    Future<([MBCalendar], [MBEvent]), Error> { promise in
+                    Future<FetchOutcome, Never> { promise in
                         Task {
                             do {
                                 let cals = try await self.provider.fetchAllCalendars()
                                 let evts = try await self.fetchEvents(fromCalendars: cals)
-                                promise(.success((cals, evts)))
+                                promise(.success(.success(cals, evts)))
                             } catch {
                                 NSLog("EventManager refresh failed: \(error)")
-                                promise(.success(([], [])))
+                                promise(.success(.failure(error)))
                             }
                         }
                     }
-                }
-                .catch { error -> Empty<([MBCalendar], [MBEvent]), Never> in
-                    NSLog("EventManager refresh failed: \(error)")
-                    return Empty(completeImmediately: true)
                 }
                 .eraseToAnyPublisher()
             }
             // **important: hop back to the main run-loop before assigning**
             .receive(on: RunLoop.main)
-            .sink { [weak self] cals, evts in
-                // now we’re safely on the main actor / main thread
-                self?.calendars = cals
-                self?.events = evts
+            .sink { [weak self] outcome in
+                guard let self = self else { return }
+                switch outcome {
+                case let .success(cals, evts):
+                    // Successful refresh — replace data and clear any stale flag.
+                    self.calendars = cals
+                    self.events = evts
+                    self.lastSuccessfulFetch = Date()
+                    self.lastFetchError = nil
+                case let .failure(error):
+                    // Preserve previous calendars/events so the menu doesn't
+                    // go blank on a transient failure (post-wake network blip,
+                    // brief Google 5xx, etc.). The staleness flag drives a UI
+                    // indicator so users still see something is wrong.
+                    //
+                    // BUT: if the user just toggled `selectedCalendarIDs` and
+                    // the resulting refresh failed, we'd otherwise still show
+                    // events from calendars they just unchecked. Filter the
+                    // preserved events against the current selection so the
+                    // toggle is honored even during the failure window.
+                    let stillSelected = Set(Defaults[.selectedCalendarIDs])
+                    self.events = self.events.filter { stillSelected.contains($0.calendar.id) }
+                    self.lastFetchError = error
+                }
             }
             .store(in: &cancellables)
     }

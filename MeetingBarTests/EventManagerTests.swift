@@ -196,3 +196,198 @@ final class RefreshTriggerTests: BaseTestCase {
         await fulfillment(of: [exp], timeout: 1)
     }
 }
+
+/// Regression tests for issues #832, #836, #869, #900: the menu used to go
+/// blank whenever a refresh failed (post-wake network blip, transient Google
+/// 5xx, etc.). EventManager must keep the previously-fetched events around and
+/// expose a `lastFetchError` flag that the UI uses to surface the stale state.
+@MainActor
+final class EventManagerStaleFetchTests: BaseTestCase {
+
+    private var cancellables = Set<AnyCancellable>()
+
+    func test_failedFetchPreservesPreviousEvents() async throws {
+        let original = makeFakeEvent(id: "PRE-WAKE",
+                                     start: .init(),
+                                     end: .init().addingTimeInterval(3600))
+        // Select the event's calendar so the failure-path filter keeps it.
+        Defaults[.selectedCalendarIDs] = [original.calendar.id]
+        let store = FakeEventStore(events: [original])
+        let manager = EventManager(provider: store, refreshInterval: 0)
+
+        // Wait for initial successful fetch.
+        let initial = expectation(description: "initial fetch")
+        manager.$events
+            .drop(while: \.isEmpty)
+            .first()
+            .sink { events in
+                XCTAssertEqual(events, [original])
+                initial.fulfill()
+            }
+            .store(in: &cancellables)
+        await fulfillment(of: [initial], timeout: 1.0)
+
+        XCTAssertNil(manager.lastFetchError, "no error before any failure")
+        XCTAssertNotNil(manager.lastSuccessfulFetch, "a success has been recorded")
+
+        // Arrange a failure on the next fetch.
+        let networkError = NSError(domain: NSURLErrorDomain,
+                                   code: NSURLErrorNotConnectedToInternet)
+        store.pendingError = networkError
+
+        // Wait for `lastFetchError` to flip.
+        let errorPublished = expectation(description: "stale flag set after failure")
+        manager.$lastFetchError
+            .dropFirst()              // skip the current nil
+            .compactMap { $0 }        // we want the first non-nil value
+            .first()
+            .sink { error in
+                XCTAssertEqual((error as NSError).domain, NSURLErrorDomain)
+                errorPublished.fulfill()
+            }
+            .store(in: &cancellables)
+
+        try await manager.refreshSources()
+        await fulfillment(of: [errorPublished], timeout: 1.0)
+
+        // The previous event must still be published — that's the fix.
+        XCTAssertEqual(manager.events, [original],
+                       "events from the last successful fetch must survive a transient failure")
+    }
+
+    func test_failureRespectsSelectedCalendarToggle() async throws {
+        // Two events from two different calendars.
+        let calA = MBCalendar(title: "A", id: "cal-A", source: nil, email: nil, color: .black)
+        let calB = MBCalendar(title: "B", id: "cal-B", source: nil, email: nil, color: .black)
+        let evA = makeFakeEvent(id: "from-A",
+                                start: .init(),
+                                end: .init().addingTimeInterval(3600),
+                                calendar: calA)
+        let evB = makeFakeEvent(id: "from-B",
+                                start: .init(),
+                                end: .init().addingTimeInterval(3600),
+                                calendar: calB)
+        let store = FakeEventStore(calendars: [calA, calB], events: [evA, evB])
+        Defaults[.selectedCalendarIDs] = ["cal-A", "cal-B"]
+        let manager = EventManager(provider: store, refreshInterval: 0)
+
+        // Initial fetch publishes both.
+        let initial = expectation(description: "initial fetch")
+        manager.$events
+            .drop(while: { $0.count < 2 })
+            .first()
+            .sink { _ in initial.fulfill() }
+            .store(in: &cancellables)
+        await fulfillment(of: [initial], timeout: 1.0)
+
+        // User unchecks calendar B. Defaults publisher fires a refresh; arrange
+        // that refresh to fail.
+        store.pendingError = NSError(domain: NSURLErrorDomain,
+                                     code: NSURLErrorNotConnectedToInternet)
+
+        // Wait for the failure handler to run by observing the stale flag.
+        let staleObserved = expectation(description: "stale flag set")
+        manager.$lastFetchError
+            .dropFirst()
+            .compactMap { $0 }
+            .first()
+            .sink { _ in staleObserved.fulfill() }
+            .store(in: &cancellables)
+        Defaults[.selectedCalendarIDs] = ["cal-A"]
+        await fulfillment(of: [staleObserved], timeout: 1.0)
+
+        // Events from cal-B must be gone — the toggle is honored even though
+        // the refresh failed.
+        XCTAssertEqual(manager.events, [evA],
+                       "deselected calendar's events must be removed even on a failed refresh")
+    }
+
+    func test_changeEventStoreProvider_clearsStaleState() async throws {
+        let oldEvent = makeFakeEvent(id: "old",
+                                     start: .init(),
+                                     end: .init().addingTimeInterval(60))
+        let oldStore = FakeEventStore(events: [oldEvent])
+        let manager = EventManager(provider: oldStore, refreshInterval: 0)
+
+        // Get initial events + a recorded success.
+        let initial = expectation(description: "initial fetch")
+        manager.$events
+            .drop(while: \.isEmpty)
+            .first()
+            .sink { _ in initial.fulfill() }
+            .store(in: &cancellables)
+        await fulfillment(of: [initial], timeout: 1.0)
+        XCTAssertNotNil(manager.lastSuccessfulFetch)
+
+        // Make the next refresh fail so lastFetchError becomes non-nil.
+        oldStore.pendingError = NSError(domain: NSURLErrorDomain,
+                                        code: NSURLErrorTimedOut)
+        let failed = expectation(description: "failure observed")
+        manager.$lastFetchError
+            .dropFirst()
+            .compactMap { $0 }
+            .first()
+            .sink { _ in failed.fulfill() }
+            .store(in: &cancellables)
+        try await manager.refreshSources()
+        await fulfillment(of: [failed], timeout: 1.0)
+
+        // Switching provider should wipe everything tied to the old one.
+        await manager.changeEventStoreProvider(.macOSEventKit, withSignOut: false)
+
+        XCTAssertEqual(manager.events, [], "events from the old provider must be cleared")
+        XCTAssertEqual(manager.calendars, [], "calendars from the old provider must be cleared")
+        XCTAssertNil(manager.lastFetchError, "stale flag from the old provider must be cleared")
+        XCTAssertNil(manager.lastSuccessfulFetch, "success timestamp from the old provider must be cleared")
+    }
+
+    func test_recoveryClearsStaleFlag() async throws {
+        let event = makeFakeEvent(id: "RECOVER",
+                                  start: .init(),
+                                  end: .init().addingTimeInterval(60))
+        let store = FakeEventStore(events: [event])
+        let manager = EventManager(provider: store, refreshInterval: 0)
+
+        // Initial success.
+        let initial = expectation(description: "initial fetch")
+        manager.$events
+            .drop(while: \.isEmpty)
+            .first()
+            .sink { _ in initial.fulfill() }
+            .store(in: &cancellables)
+        await fulfillment(of: [initial], timeout: 1.0)
+
+        // Trigger failure.
+        store.pendingError = NSError(domain: NSURLErrorDomain,
+                                     code: NSURLErrorTimedOut)
+        let failed = expectation(description: "failure observed")
+        manager.$lastFetchError
+            .dropFirst()
+            .compactMap { $0 }
+            .first()
+            .sink { _ in failed.fulfill() }
+            .store(in: &cancellables)
+        try await manager.refreshSources()
+        await fulfillment(of: [failed], timeout: 1.0)
+
+        // Now a successful refresh: lastFetchError should clear, and the
+        // success timestamp should advance.
+        let priorSuccess = manager.lastSuccessfulFetch
+        let recovered = expectation(description: "stale flag cleared")
+        manager.$lastFetchError
+            .dropFirst()
+            .filter { $0 == nil }
+            .first()
+            .sink { _ in recovered.fulfill() }
+            .store(in: &cancellables)
+        try await manager.refreshSources()
+        await fulfillment(of: [recovered], timeout: 1.0)
+
+        XCTAssertNil(manager.lastFetchError)
+        if let prior = priorSuccess, let now = manager.lastSuccessfulFetch {
+            XCTAssertGreaterThanOrEqual(now, prior, "success timestamp should be >= the previous one")
+        } else {
+            XCTAssertNotNil(manager.lastSuccessfulFetch)
+        }
+    }
+}
