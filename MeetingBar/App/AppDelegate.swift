@@ -24,6 +24,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUserNotifi
     private var statusLoopTask: Task<Void, Never>?
 
     private var eventCancellable: AnyCancellable?
+    private var fetchStateCancellable: AnyCancellable?
 
     func applicationDidFinishLaunching(_: Notification) {
         // AppStore sync
@@ -82,6 +83,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUserNotifi
                 if let next = events.nextEvent() {
                     Task { await scheduleEventNotification(next) }
                 }
+            }
+
+        // Surface refresh failures in the menu bar (issues #832, #836, #869,
+        // #900). The status bar button dims, the tooltip explains when the
+        // last successful refresh occurred, and the dropdown shows a banner.
+        fetchStateCancellable = eventManager.$lastFetchError
+            .combineLatest(eventManager.$lastSuccessfulFetch)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] error, lastSuccess in
+                guard let self = self else { return }
+                self.statusBarItem.isFetchStale = error != nil
+                self.statusBarItem.lastSuccessfulFetch = lastSuccess
+                self.statusBarItem.updateTitle()
+                self.statusBarItem.updateMenu()
             }
 
         startAsyncLoops()

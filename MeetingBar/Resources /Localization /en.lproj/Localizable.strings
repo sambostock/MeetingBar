@@ -249,6 +249,12 @@
 "status_bar_error_link_missed_message" = "Link not found, or your meeting service is not yet supported";
 "status_bar_error_app_link_title" = "Oops! Unable to open the link in the %@";
 "status_bar_error_app_link_message" = "Ensure you have the %@ installed, or open such links in a web browser from the preferences instead.";
+"status_bar_stale_indicator" = "MeetingBar: events may be out of date — last refresh failed.";
+"status_bar_stale_last_success" = "Last successful refresh: %@";
+"status_bar_stale_never_succeeded" = "No successful refresh yet — check your network and calendar permissions.";
+"status_bar_stale_menu_banner_with_time" = "⚠️ Events may be out of date (last refresh: %@)";
+"status_bar_stale_menu_banner_no_success" = "⚠️ No successful refresh yet";
+"status_bar_accessibility_stale" = "MeetingBar — events out of date, last refresh failed";
 // MARK: - Welcome screen
 
 "welcome_screen_greeting_main_title" = "Hi! MeetingBar is such a simple app that everything is almost ready.";
