@@ -21,6 +21,33 @@ enum AuthError: Error {
     case refreshFailed
 }
 
+/// Classifies AppAuth/OAuth errors so we only discard the refresh token when the
+/// upstream IdP has *actually* invalidated it. Network blips, clock skew, server
+/// 5xx, and other transient failures must not wipe auth — that was the source of
+/// the "must re-add Google Calendar every morning" regression (see issues
+/// #832, #836, #869, #900).
+enum AuthErrorClassifier {
+    /// OAuth 2.0 RFC 6749 §5.2 codes that indicate the refresh token (or client
+    /// credentials) is no longer accepted by the IdP — no amount of retrying
+    /// will help, the user must re-authenticate.
+    static let permanentTokenErrorCodes: Set<Int> = [
+        OIDErrorCodeOAuthToken.invalidGrant.rawValue,
+        OIDErrorCodeOAuthToken.invalidClient.rawValue,
+        OIDErrorCodeOAuthToken.unauthorizedClient.rawValue,
+        OIDErrorCodeOAuthToken.invalidScope.rawValue,
+        OIDErrorCodeOAuthToken.unsupportedGrantType.rawValue
+    ]
+
+    /// Returns true only for errors that mean the stored auth state can never
+    /// recover — i.e., the refresh token has been revoked or is invalid.
+    /// Defaults to `false` so unknown / transient errors keep the auth state.
+    static func isPermanent(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        guard nsErr.domain == OIDOAuthTokenErrorDomain else { return false }
+        return permanentTokenErrorCodes.contains(nsErr.code)
+    }
+}
+
 extension OIDAuthState {
     /// token is considered fresh if it expires later than 300 seconds from now
     var isTokenFresh: Bool {
@@ -237,6 +264,12 @@ final class GCEventStore: NSObject,
         try await task.value
     }
 
+    /// Backoff schedule for a transient refresh failure. Total budget ~31s
+    /// gives the network time to come up after a sleep/wake before we surface
+    /// failure to the user. We must NOT retry permanent OAuth errors — those
+    /// will only succeed after the user re-authenticates.
+    private static let refreshBackoffSeconds: [UInt64] = [1, 2, 4, 8, 16]
+
     private func validAccessToken(forceRefresh: Bool = false) async throws -> String {
         guard let state = authState else { throw AuthError.notSignedIn }
 
@@ -250,26 +283,51 @@ final class GCEventStore: NSObject,
 
         let task = Task<String, Error> {
             defer { refreshTask = nil }
-            return try await withCheckedThrowingContinuation { cont in
-                if forceRefresh { state.setNeedsTokenRefresh() }
-
-                state.performAction { [weak self] accessToken, _, error in
-                    guard let self else { return }
-                    if let token = accessToken {
-                        cont.resume(returning: token) // stateChangeDelegate persists new tokens
-                    } else {
-                        if let err = error as NSError?,
-                           err.domain == OIDOAuthTokenErrorDomain {
-                            self.clearAuthState()
-                        }
-                        cont.resume(throwing: error ?? AuthError.refreshFailed)
-                    }
-                }
-            }
+            return try await self.performTokenRefreshWithBackoff(state: state, forceRefresh: forceRefresh)
         }
 
         refreshTask = task
         return try await task.value
+    }
+
+    private func performTokenRefreshWithBackoff(state: OIDAuthState, forceRefresh: Bool) async throws -> String {
+        var lastError: Error?
+        // attempt 0 + retries from the backoff schedule
+        for attempt in 0 ... Self.refreshBackoffSeconds.count {
+            do {
+                return try await performTokenRefresh(state: state, forceRefresh: forceRefresh)
+            } catch {
+                lastError = error
+                // Permanent errors mean the refresh token is invalid — stop
+                // immediately and clear state so the user is prompted to sign
+                // back in.
+                if AuthErrorClassifier.isPermanent(error) {
+                    clearAuthState()
+                    throw error
+                }
+                // Transient error: wait and try again, unless we're out of
+                // retries.
+                if attempt < Self.refreshBackoffSeconds.count {
+                    let seconds = Self.refreshBackoffSeconds[attempt]
+                    try? await Task.sleep(nanoseconds: seconds * NSEC_PER_SEC)
+                }
+            }
+        }
+        throw lastError ?? AuthError.refreshFailed
+    }
+
+    private func performTokenRefresh(state: OIDAuthState, forceRefresh: Bool) async throws -> String {
+        try await withCheckedThrowingContinuation { cont in
+            if forceRefresh { state.setNeedsTokenRefresh() }
+
+            state.performAction { accessToken, _, error in
+                if let token = accessToken {
+                    cont.resume(returning: token) // stateChangeDelegate persists new tokens
+                } else {
+                    cont.resume(throwing: error ?? AuthError.refreshFailed)
+                }
+            }
+        }
     }
 
     // MARK: Keychain persistence
@@ -318,11 +376,14 @@ final class GCEventStore: NSObject,
             switch http.statusCode {
             case 401, 403:
                 if !retrying {
-                    // force-refresh and retry
+                    // force-refresh and retry. validAccessToken handles
+                    // permanent vs. transient classification internally.
                     _ = try await validAccessToken(forceRefresh: true)
                     return try await fetchJSON(url, retrying: true)
                 }
-                // refresh token revoked – force re‑login
+                // Already retried with a fresh token and still 401/403 — the
+                // grant itself is invalid (revoked/scope changed). Force
+                // re-login.
                 clearAuthState()
                 throw AuthError.notSignedIn
             case 200...299:
@@ -355,9 +416,10 @@ final class GCEventStore: NSObject,
     }
 
     func authState(_ state: OIDAuthState, didEncounterAuthorizationError error: Error) {
-        let nsErr = error as NSError
-        if nsErr.domain == OIDOAuthTokenErrorDomain {
-            // refresh token invalid → clean state & notify
+        // Only discard auth state on RFC 6749 §5.2 codes that mean the IdP has
+        // permanently rejected the grant. Transient network/server errors must
+        // not nuke the refresh token (issues #832, #836, #869, #900).
+        if AuthErrorClassifier.isPermanent(error) {
             clearAuthState()
         }
     }
