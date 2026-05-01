@@ -16,9 +16,10 @@ func makeFakeEvent(
     isAllDay: Bool = false,
     status: MBEventStatus = .confirmed,
     withLink: Bool = false,
-    participationStatus: MBEventAttendeeStatus = .accepted
+    participationStatus: MBEventAttendeeStatus = .accepted,
+    calendar: MBCalendar? = nil
 ) -> MBEvent {
-    let calendar = MBCalendar(
+    let calendar = calendar ?? MBCalendar(
         title: "Test Calendar",
         id: "cal_\(id)",
         source: nil,

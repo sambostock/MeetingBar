@@ -32,6 +32,15 @@ final class StatusBarItemController {
 
     var events: [MBEvent] = []
 
+    /// True when the most recent calendar fetch failed. Drives a "stale" UI
+    /// indicator so users notice silent refresh failures without opening the
+    /// menu (issues #832, #836, #869, #900).
+    var isFetchStale: Bool = false
+
+    /// Timestamp of the last successful refresh, surfaced in the tooltip when
+    /// the fetch is stale.
+    var lastSuccessfulFetch: Date?
+
     let installationDate = getInstallationDate()
 
     weak var appdelegate: AppDelegate!
@@ -312,7 +321,39 @@ final class StatusBarItemController {
                     button.toolTip = nextEvent.title
                 }
             }
+
+            applyStaleStateIfNeeded(to: button)
         }
+    }
+
+    private func applyStaleStateIfNeeded(to button: NSStatusBarButton) {
+        // appearsDisabled dims both image and title at the system level, giving
+        // a clear at-a-glance "something is off" signal without requiring a new
+        // asset. Tooltip + accessibilityLabel explain it on hover / via AT.
+        button.appearsDisabled = isFetchStale
+        guard isFetchStale else {
+            button.setAccessibilityLabel(nil)
+            return
+        }
+
+        let stalePrefix = "status_bar_stale_indicator".loco()
+        var tooltipPieces: [String] = [stalePrefix]
+        if let last = lastSuccessfulFetch {
+            let formatter = DateFormatter()
+            formatter.locale = I18N.instance.locale
+            formatter.dateStyle = .none
+            formatter.timeStyle = .short
+            tooltipPieces.append("status_bar_stale_last_success".loco(formatter.string(from: last)))
+        } else {
+            tooltipPieces.append("status_bar_stale_never_succeeded".loco())
+        }
+        if let existing = button.toolTip, !existing.isEmpty {
+            tooltipPieces.append(existing)
+        }
+        button.toolTip = tooltipPieces.joined(separator: "\n")
+        // VoiceOver users miss the visual dim entirely, so spell it out
+        // explicitly instead of relying on AppKit's default "dimmed" hint.
+        button.setAccessibilityLabel("status_bar_accessibility_stale".loco())
     }
 
     /*
@@ -331,6 +372,25 @@ final class StatusBarItemController {
 
         statusItemMenu.autoenablesItems = false
         statusItemMenu.removeAllItems()
+
+        // Surface staleness inside the dropdown too — the dimmed icon is easy
+        // to miss, especially when the menu is the user's first stop.
+        if isFetchStale {
+            let bannerTitle: String
+            if let last = lastSuccessfulFetch {
+                let formatter = DateFormatter()
+                formatter.locale = I18N.instance.locale
+                formatter.dateStyle = .none
+                formatter.timeStyle = .short
+                bannerTitle = "status_bar_stale_menu_banner_with_time".loco(formatter.string(from: last))
+            } else {
+                bannerTitle = "status_bar_stale_menu_banner_no_success".loco()
+            }
+            let bannerItem = NSMenuItem(title: bannerTitle, action: nil, keyEquivalent: "")
+            bannerItem.isEnabled = false
+            statusItemMenu.addItem(bannerItem)
+            statusItemMenu.addItem(.separator())
+        }
 
         if Defaults[.selectedCalendarIDs].isEmpty == false {
             let today = Calendar.current.startOfDay(for: Date())
